@@ -167,3 +167,355 @@ returns_long |>
                           `Max date` = format(DATE[which.max(return)], "%b %Y"), `Max value` = max(return)) |>
   research_flextable("Extreme monthly returns (%)")
 ```
+
+
+## Econometric Methodology
+
+This section sets out the economic reasoning behind the model, the procedure used to classify the integration order of each series, the reasons for choosing a VAR in levels over the alternatives, the mathematical form of the model, and the estimation and diagnostic strategy applied in Section 4.
+
+### A. Theoretical framework and expected relationships
+
+The Philippine equity market, the peso and gold are connected through three main channels.
+
+1. **Portfolio-balance (stock-oriented) channel.** Rising Philippine equity prices attract foreign portfolio inflows. Converting those inflows into pesos raises demand for the currency, so equity returns are expected to *lead* peso movements with a positive sign (Branson, 1983).
+2. **Trade and balance-sheet (flow-oriented) channel.** Exchange-rate movements change firms' competitiveness, import costs and the peso cost of foreign-currency debt, and so feed into earnings and equity prices (Dornbusch & Fischer, 1980). For an import-dependent economy like the Philippines, where many listed firms carry US-dollar liabilities, a stronger peso tends to support equity values. The net sign is still theoretically ambiguous because exporters are hurt by appreciation.
+3. **Safe-haven and US-dollar channels for gold.** Gold tends to rise when equities sell off, so it acts as a safe haven in stress periods while being roughly uncorrelated with stocks on average (Baur & Lucey, 2010; Baur & McDermott, 2010). Gold is priced in US dollars, so a weaker dollar raises the dollar price of gold and tends to strengthen emerging-market currencies at the same time (Capie et al., 2005). Risk-off episodes push the other way: gold rises while the peso weakens.
+
+**Sign convention.** The case brief defines `PHP_RET` only as the "peso exchange-rate return". We read a positive value as a rise in the value of the peso, that is, the return from holding pesos. If the series is instead the change in the PHP-per-USD rate, every expected sign involving `PHP_RET` below reverses. The statistical tests are unaffected; only the economic reading changes.
+
+**Efficient-market benchmark.** Under weak-form market efficiency, past returns contain no exploitable information about future returns (Fama, 1970). The Granger-predictability tests in Section 4 therefore test this benchmark directly. Rejecting the null would mean that information is absorbed into prices across these markets with a lag.
+
+The framework also separates two kinds of interaction that the model captures in different places. *Contemporaneous* co-movement within the same month appears in the correlation of the VAR residuals and drives the impulse-response identification. *Lagged* (predictive) effects appear in the slope coefficients and drive the Granger tests.
+
+```{r expected-relationships}
+# Fixed column widths (inches, about 6.3 in total) so long text wraps instead of running off the PDF page
+fit_widths <- function(ft, widths) ft |> set_table_properties(layout = "fixed") |> width(width = widths)
+
+# Expected signs implied by the theoretical channels (PHP_RET > 0 read as peso appreciation)
+tribble(
+  ~Relationship,         ~Mechanism,                                                                            ~`Expected sign`,                          ~`Expected timing`,                    ~Source,
+  "PSEI_RET \u2192 PHP_RET",  "Equity gains attract foreign portfolio inflows that raise demand for pesos",          "Positive",                                "Same month and lagged (PSEI leads)",  "Branson (1983)",
+  "PHP_RET \u2192 PSEI_RET",  "Peso strength lowers import costs and foreign-debt burdens; hurts exporters",        "Ambiguous; positive if import/debt effects dominate", "Lagged (PHP leads)",       "Dornbusch & Fischer (1980)",
+  "GOLD_RET \u2194 PSEI_RET", "Flight to safety: investors move from equities into gold in stress periods",         "Negative in stress; near zero on average", "Mostly same month",                   "Baur & Lucey (2010); Baur & McDermott (2010)",
+  "GOLD_RET \u2194 PHP_RET",  "Common US-dollar factor (positive) versus risk-off episodes (negative)",             "Ambiguous; positive if the dollar factor dominates", "Mostly same month",          "Capie et al. (2005)",
+  "Own lags",            "Weak-form efficiency: past returns should not predict future returns",              "Zero",                                    "Lagged",                              "Fama (1970)"
+) |>
+  research_flextable("Theoretical channels and expected relationships among the three return series") |>
+  fit_widths(c(1.2, 2.1, 1.1, 0.9, 1.0))
+```
+
+### B. Unit root testing procedures, hypotheses, deterministic terms, and lag selection
+
+The choice among VAR, VECM and ARDL depends on the integration order of the series, so each return series is tested with three complementary tests. The first two have a unit root as the null hypothesis and the third has stationarity as the null. A series is classified with confidence only when the tests agree, which guards against the low power of unit-root tests in samples of this size.
+
+**Augmented Dickey–Fuller (ADF) test** (Dickey & Fuller, 1979; Said & Dickey, 1984). For each series $y_t$ we estimate
+
+$$
+\Delta y_t = \alpha + \gamma\, y_{t-1} + \sum_{j=1}^{k} \delta_j\, \Delta y_{t-j} + \varepsilon_t
+\tag{3.1}
+$$
+
+where $\Delta y_t = y_t - y_{t-1}$, $\alpha$ is a constant, $\gamma$ is the unit-root parameter, the $k$ lagged differences absorb serial correlation in $\varepsilon_t$, and $\varepsilon_t$ is white noise.
+
+- $H_0:\ \gamma = 0$ (unit root; $y_t$ is non-stationary)
+- $H_1:\ \gamma < 0$ (stationary)
+- The test statistic is $\tau = \hat\gamma / \operatorname{se}(\hat\gamma)$, compared with Dickey–Fuller critical values. Reject $H_0$ when $\tau$ is below the 5% critical value.
+
+*Deterministic terms.* Monthly returns fluctuate around a possibly non-zero mean and, as Figure 1 shows, have no visible trend. The main specification therefore includes a constant but no trend. Following Elder and Kennedy (2001), a constant-plus-trend version is also run as a robustness check:
+
+$$
+\Delta y_t = \alpha + \beta t + \gamma\, y_{t-1} + \sum_{j=1}^{k} \delta_j\, \Delta y_{t-j} + \varepsilon_t
+\tag{3.2}
+$$
+
+*Lag selection.* The number of lagged differences $k$ is chosen by the Akaike information criterion (AIC), searching from $0$ up to the Schwert (1989) maximum $k_{\max} = \lfloor 12\,(T/100)^{1/4} \rfloor$, which is `r floor(12 * (nrow(data_var) / 100)^(1/4))` for $T = `r nrow(data_var)`$. AIC is preferred to the more parsimonious Schwarz criterion here because choosing too few lags distorts the size of the ADF test more than choosing too many.
+
+**Phillips–Perron (PP) test** (Phillips & Perron, 1988). The PP test has the same null and alternative as the ADF test and uses Equation (3.1) with a constant but without the lagged differences ($k = 0$). Instead of adding lags, it corrects the $\tau$ statistic non-parametrically for serial correlation and heteroskedasticity, using a Newey–West (1987) long-run variance estimator with bandwidth $\ell = \lfloor 4\,(T/100)^{1/4} \rfloor = `r trunc(4 * (nrow(data_var) / 100)^(1/4))`$. This makes it a useful check on the ADF result, because it does not depend on the choice of $k$.
+
+**KPSS test** (Kwiatkowski et al., 1992). The KPSS test reverses the hypotheses. Each series is decomposed as
+
+$$
+y_t = \xi + r_t + u_t, \qquad r_t = r_{t-1} + v_t, \quad v_t \sim \text{iid}(0, \sigma_v^2)
+\tag{3.3}
+$$
+
+where $\xi$ is a constant level, $r_t$ is a random walk and $u_t$ is a stationary error.
+
+- $H_0:\ \sigma_v^2 = 0$ (the series is level-stationary)
+- $H_1:\ \sigma_v^2 > 0$ (the series contains a unit root)
+- The test statistic is $\eta_\mu = T^{-2} \sum_{t=1}^{T} S_t^2 / \hat\sigma^2_{LR}$, where $S_t$ is the partial sum of the demeaned series and $\hat\sigma^2_{LR}$ is its Newey–West long-run variance (same bandwidth $\ell$). Reject $H_0$ when $\eta_\mu$ exceeds the 5% critical value.
+
+**Decision rule.** A series is classified as $I(0)$ when both the ADF and PP tests reject a unit root and the KPSS test fails to reject stationarity at the 5% level. It is treated as having a unit root, and its first difference is then tested, when the ADF and PP tests fail to reject and the KPSS test rejects. Any other combination is reported as inconclusive.
+
+```{r unit-root-tests}
+# Lag limits from the sample size: Schwert (1989) maximum ADF lag and Newey-West bandwidth used by PP and KPSS
+ur_lmax <- floor(12 * (nrow(data_var) / 100)^(1/4))
+nw_bw   <- trunc(4 * (nrow(data_var) / 100)^(1/4))
+
+# ADF (constant; constant + trend), PP and KPSS for one series; returns one row per test
+unit_root_rows <- function(x, series) {
+  adf_c <- ur.df(x, type = "drift", lags = ur_lmax, selectlags = "AIC")
+  adf_t <- ur.df(x, type = "trend", lags = ur_lmax, selectlags = "AIC")
+  pp    <- ur.pp(x, type = "Z-tau", model = "constant", lags = "short")
+  kpss  <- ur.kpss(x, type = "mu", lags = "short")
+  tibble(
+    Series        = series,
+    Test          = c("ADF", "ADF (robustness)", "PP", "KPSS"),
+    Deterministic = c("Constant", "Constant + trend", "Constant", "Constant"),
+    `Lags / bandwidth` = c(nrow(adf_c@testreg$coefficients) - 2,   # lagged differences chosen by AIC
+                           nrow(adf_t@testreg$coefficients) - 3,
+                           nw_bw, nw_bw),
+    `Null hypothesis` = c(rep("Unit root", 3), "Stationary"),
+    Statistic     = c(adf_c@teststat[1], adf_t@teststat[1], pp@teststat, kpss@teststat),
+    `5% critical value` = c(adf_c@cval[1, "5pct"], adf_t@cval[1, "5pct"], pp@cval[1, "5pct"], kpss@cval[1, "5pct"])
+  ) |>
+    # Unit-root tests reject in the left tail; KPSS rejects in the right tail
+    mutate(`Reject H0 at 5%` = if_else(Test == "KPSS", Statistic > `5% critical value`,
+                                                       Statistic < `5% critical value`))
+}
+
+unit_root_tbl <- map2(data_var[ret_vars], ret_vars, unit_root_rows) |> bind_rows()
+
+unit_root_tbl |>
+  mutate(`Reject H0 at 5%` = if_else(`Reject H0 at 5%`, "Yes", "No")) |>
+  research_flextable("Unit-root and stationarity tests on monthly returns (levels)") |>
+  fit_widths(c(0.8, 1.0, 1.0, 0.7, 0.8, 0.7, 0.7, 0.6))
+tbl_unit_root <- table_no   # table number, for cross-references in the text
+```
+
+### C. Integration-order classification of each variable
+
+```{r integration-order}
+# Apply the confirmatory decision rule to the main ADF, PP and KPSS results of each series
+integration_order <- unit_root_tbl |>
+  filter(Test != "ADF (robustness)") |>
+  select(Series, Test, `Reject H0 at 5%`) |>
+  pivot_wider(names_from = Test, values_from = `Reject H0 at 5%`) |>
+  mutate(Order = case_when(ADF & PP & !KPSS  ~ "I(0)",
+                           !ADF & !PP & KPSS ~ "Unit root: test first difference",
+                           TRUE              ~ "Inconclusive"))
+
+all_stationary <- all(integration_order$Order == "I(0)")
+
+integration_order |>
+  mutate(across(c(ADF, PP), \(r) if_else(r, "Rejects unit root", "Does not reject")),
+         KPSS = if_else(KPSS, "Rejects stationarity", "Does not reject stationarity")) |>
+  rename(`ADF (constant)` = ADF, `Integration order` = Order) |>
+  research_flextable("Integration-order classification (5% level)") |>
+  fit_widths(c(0.8, 1.3, 1.3, 1.6, 1.3))
+tbl_integration <- table_no
+```
+
+All three tests agree for every series (Tables `r tbl_unit_root` and `r tbl_integration`). The ADF and PP statistics lie well below their 5% critical values, and the KPSS statistics lie well below theirs. The constant-plus-trend ADF regressions give the same verdict, so the result does not depend on the choice of deterministic terms. `PSEI_RET`, `PHP_RET` and `GOLD_RET` are therefore each classified as **I(0)**, that is, stationary in levels. This fits the nature of the data: returns are already first differences of (log) prices, which are typically I(1). Since the levels are I(0), first differences need not be tested, and the question of I(2) behaviour does not arise.
+
+### D. Model selection rationale
+
+Figure 3 shows how the integration order determines the appropriate framework. The highlighted path is the one supported by the results in Table `r tbl_integration`.
+
+```{r model-decision, fig.height=4.2, fig.cap="Figure 3. Model-selection decision path (highlighted branch is supported by the unit-root results)"}
+# Branch taken: all I(0) -> VAR in levels; mixed -> ARDL; all with unit roots -> Johansen test
+n_I0   <- sum(integration_order$Order == "I(0)")
+branch <- case_when(n_I0 == length(ret_vars) ~ "I0", n_I0 == 0 ~ "I1", TRUE ~ "mixed")
+
+nodes <- tribble(
+  ~id, ~x,   ~y, ~label,                                    ~branch,
+  1,   0,    4,  "Unit-root tests on each series\n(ADF, PP, KPSS)", "all",
+  2,  -2.4,  3,  "All series I(0)",                         "I0",
+  3,   0,    3,  "Mixed I(0) / I(1)",                       "mixed",
+  4,   2.4,  3,  "All series I(1)",                         "I1",
+  5,  -2.4,  2,  "VAR in levels",                           "I0",
+  6,   0,    2,  "ARDL bounds test\n(single equation)",     "mixed",
+  7,   2.4,  2,  "Johansen cointegration test",             "I1",
+  8,   1.5,  1,  "Rank r > 0: VECM",                        "I1",
+  9,   3.3,  1,  "Rank r = 0: VAR in\nfirst differences",   "I1"
+) |>
+  mutate(on_path = branch %in% c("all", .env$branch))
+
+edges <- tibble(from = c(1, 1, 1, 2, 3, 4, 7, 7), to = c(2, 3, 4, 5, 6, 7, 8, 9)) |>
+  left_join(select(nodes, id, x, y, on_path), by = c("from" = "id")) |>
+  left_join(select(nodes, id, xend = x, yend = y, on_to = on_path), by = c("to" = "id")) |>
+  mutate(on_path = on_path & on_to,
+         y = y - 0.22, yend = yend + 0.22)            # start and stop arrows at the box edges
+
+ggplot() +
+  geom_segment(data = edges, aes(x, y, xend = xend, yend = yend, color = on_path),
+               arrow = arrow(length = unit(2.5, "mm"), type = "closed"), linewidth = 0.6) +
+  geom_label(data = nodes, aes(x, y, label = label, fill = on_path, color = on_path),
+             size = 3.3, label.padding = unit(2.5, "mm"), lineheight = 0.95) +
+  scale_fill_manual(values = c(`TRUE` = "#DCE7F3", `FALSE` = "white"), guide = "none") +
+  scale_color_manual(values = c(`TRUE` = "#1F4E79", `FALSE` = "grey65"), guide = "none") +
+  coord_cartesian(xlim = c(-3.6, 4.4), ylim = c(0.6, 4.4)) +
+  theme_void()
+```
+
+Because every series is I(0), the **VAR in levels** is the appropriate framework. The alternatives are less suitable for the main analysis for the following reasons.
+
+- **VAR in first differences.** Differencing is needed only to remove unit roots. Differencing returns that are already stationary over-differences them, which introduces a non-invertible moving-average unit root into the errors so that no finite-order VAR fits the data well (Plosser & Schwert, 1977). It would also change the question being asked from how returns interact to how *changes in returns* interact, which has no clear economic meaning.
+- **VECM.** An error-correction model requires the variables to be I(1) and cointegrated (Engle & Granger, 1987; Johansen, 1991). Cointegration describes a stationary combination of non-stationary variables, so it is not defined for series that are already stationary. With three I(0) series the Johansen rank would simply be full ($r = K = 3$), and a full-rank VECM is algebraically the same model as the VAR in levels. No error-correction term or long-run equilibrium can be meaningfully estimated.
+- **ARDL bounds test.** The ARDL approach (Pesaran et al., 2001) is designed for a *single* dependent variable with regressors that may be a mix of I(0) and I(1), and it requires the regressors to be weakly exogenous with respect to the long-run relationship. The research question asks how the three markets interact *with one another*, and the case brief requires all three returns to be treated as endogenous unless there is a strong reason not to. Neither economic theory (Section 3.A) nor the data give grounds for treating any of the three as exogenous. Its main advantage, the bounds test for a long-run level relationship, also has no role when every variable is stationary.
+
+The VAR in levels treats every variable symmetrically as endogenous, so each return can respond to the history of all three (Sims, 1980). It also provides the three tools the research question calls for: Granger-predictability tests, impulse response functions (IRFs) and forecast-error variance decompositions (FEVDs).
+
+```{r model-comparison}
+# Summary of why each candidate framework is or is not used for the main analysis
+tribble(
+  ~Framework,               ~`Requires`,                                                ~`Fit with this case`,                                                                  ~Decision,
+  "VAR in levels",          "All variables I(0)",                                       "All three returns are I(0); all treated as endogenous; supports Granger tests, IRF and FEVD", "Selected",
+  "VAR in differences",     "Variables I(1) and not cointegrated",                      "Over-differences stationary returns (non-invertible MA errors); loses the meaning of the question", "Rejected",
+  "VECM",                   "Variables I(1) with cointegration rank 0 < r < K",         "Cointegration undefined for I(0) series; full rank collapses to the VAR in levels",        "Not applicable",
+  "ARDL bounds test",       "Single equation; I(0)/I(1) mix; weakly exogenous regressors", "Question is about mutual interaction; brief treats all returns as endogenous; no long-run level relation to test", "Rejected"
+) |>
+  research_flextable("Comparison of candidate frameworks") |>
+  fit_widths(c(1.1, 1.5, 2.8, 0.9))
+```
+
+### E. Mathematical specification of the selected model
+
+Let $\mathbf{y}_t = (\text{PSEI}_t,\ \text{PHP}_t,\ \text{GOLD}_t)'$ be the $K \times 1$ vector ($K = 3$) of monthly returns in percent, where $\text{PSEI}_t$, $\text{PHP}_t$ and $\text{GOLD}_t$ stand for `PSEI_RET`, `PHP_RET` and `GOLD_RET`. The reduced-form VAR of order $p$ is
+
+$$
+\mathbf{y}_t = \mathbf{c} + \mathbf{A}_1 \mathbf{y}_{t-1} + \mathbf{A}_2 \mathbf{y}_{t-2} + \cdots + \mathbf{A}_p \mathbf{y}_{t-p} + \mathbf{u}_t,
+\qquad \mathbf{u}_t \sim (\mathbf{0}, \boldsymbol{\Sigma}_u)
+\tag{3.4}
+$$
+
+where
+
+- $\mathbf{c} = (c_1, c_2, c_3)'$ is a $K \times 1$ vector of intercepts;
+- $\mathbf{A}_i$ is the $K \times K$ coefficient matrix at lag $i = 1, \ldots, p$, with typical element $a_{jk}^{(i)}$ measuring the effect of variable $k$ at lag $i$ on variable $j$;
+- $\mathbf{u}_t$ is a $K \times 1$ vector of reduced-form errors that are serially uncorrelated, with $E(\mathbf{u}_t) = \mathbf{0}$ and covariance matrix $\boldsymbol{\Sigma}_u$;
+- $p$ is the lag order, selected as described in Section 3.F.
+
+Written out equation by equation, the system is
+
+$$
+\begin{aligned}
+\text{PSEI}_t &= c_1 + \sum_{i=1}^{p} \left( a_{11}^{(i)} \text{PSEI}_{t-i} + a_{12}^{(i)} \text{PHP}_{t-i} + a_{13}^{(i)} \text{GOLD}_{t-i} \right) + u_{1t} \\
+\text{PHP}_t  &= c_2 + \sum_{i=1}^{p} \left( a_{21}^{(i)} \text{PSEI}_{t-i} + a_{22}^{(i)} \text{PHP}_{t-i} + a_{23}^{(i)} \text{GOLD}_{t-i} \right) + u_{2t} \\
+\text{GOLD}_t &= c_3 + \sum_{i=1}^{p} \left( a_{31}^{(i)} \text{PSEI}_{t-i} + a_{32}^{(i)} \text{PHP}_{t-i} + a_{33}^{(i)} \text{GOLD}_{t-i} \right) + u_{3t}
+\end{aligned}
+\tag{3.5}
+$$
+
+The off-diagonal coefficients $a_{jk}^{(i)}$ ($j \neq k$) carry the lagged *spillovers* between markets. The diagonal coefficients $a_{jj}^{(i)}$ carry each market's own persistence. Same-month co-movement is not part of the slope coefficients; it appears in the off-diagonal elements of $\boldsymbol{\Sigma}_u$.
+
+**Stability.** The VAR is stable (stationary) if all roots of the characteristic polynomial lie outside the unit circle. Equivalently, every eigenvalue $\lambda$ of the companion matrix has modulus below one:
+
+$$
+\det\!\left(\mathbf{I}_K - \mathbf{A}_1 z - \cdots - \mathbf{A}_p z^p\right) \neq 0 \ \text{ for } |z| \le 1
+\quad \Longleftrightarrow \quad |\lambda| < 1 .
+\tag{3.6}
+$$
+
+**Long-run mean.** Because the system is stable, each return reverts to its unconditional mean
+
+$$
+\boldsymbol{\mu} = E(\mathbf{y}_t) = \left(\mathbf{I}_K - \mathbf{A}_1 - \cdots - \mathbf{A}_p\right)^{-1} \mathbf{c}.
+\tag{3.7}
+$$
+
+Since all series are I(0), the model has no long-run *level* (cointegrating) relationship to estimate. "Long-run" effects in this study therefore mean the *cumulative* impulse responses, which give the total effect of a shock on the price level implied by the returns, rather than an equilibrium relation.
+
+**Granger predictability.** Variable $k$ does not Granger-cause variable $j$ (Granger, 1969) if its lags add no predictive information to the equation for $j$:
+
+$$
+H_0:\ a_{jk}^{(1)} = a_{jk}^{(2)} = \cdots = a_{jk}^{(p)} = 0
+\qquad \text{vs.} \qquad
+H_1:\ a_{jk}^{(i)} \neq 0 \ \text{for some } i .
+\tag{3.8}
+$$
+
+This null is tested with a Wald $F$-test on the $p$ restrictions in equation $j$. Each of the six directional pairs is tested. In addition, the `vars` block test checks whether each variable predicts the other two jointly, and the instantaneous-causality test checks whether the corresponding elements of $\boldsymbol{\Sigma}_u$ are zero. A rejection shows *predictive* content only. It does not show that one market causes movements in another in a structural sense.
+
+**Impulse responses and identification.** The elements of $\mathbf{u}_t$ are correlated with one another, so shocks must be orthogonalised before their effects can be traced separately. We use the Cholesky factorisation $\boldsymbol{\Sigma}_u = \mathbf{P}\mathbf{P}'$, with $\mathbf{P}$ lower-triangular, which defines orthogonal shocks $\boldsymbol{\varepsilon}_t = \mathbf{P}^{-1}\mathbf{u}_t$ with $E(\boldsymbol{\varepsilon}_t \boldsymbol{\varepsilon}_t') = \mathbf{I}_K$. The moving-average representation is then
+
+$$
+\mathbf{y}_t = \boldsymbol{\mu} + \sum_{h=0}^{\infty} \boldsymbol{\Phi}_h \mathbf{P}\, \boldsymbol{\varepsilon}_{t-h} = \boldsymbol{\mu} + \sum_{h=0}^{\infty} \boldsymbol{\Theta}_h\, \boldsymbol{\varepsilon}_{t-h},
+\qquad \boldsymbol{\Phi}_0 = \mathbf{I}_K,\ \ \boldsymbol{\Phi}_h = \sum_{i=1}^{\min(h,p)} \boldsymbol{\Phi}_{h-i}\mathbf{A}_i
+\tag{3.9}
+$$
+
+where element $(j,k)$ of $\boldsymbol{\Theta}_h = \boldsymbol{\Phi}_h \mathbf{P}$ is the response of variable $j$ after $h$ months to a one-standard-deviation shock in variable $k$.
+
+The Cholesky ordering is a timing assumption: a variable ordered earlier can affect later variables within the same month, but not the reverse. We use the ordering **GOLD → PHP → PSEI**, justified as follows.
+
+1. Gold is priced in global US-dollar markets, and the Philippines is a price-taker in those markets. A Philippine-specific shock is therefore assumed not to move the world gold price within the month.
+2. The peso reflects global dollar conditions and Bangko Sentral ng Pilipinas policy, which equity investors price in quickly. It is placed before equities.
+3. Philippine equities are ordered last, so they may respond within the month to both gold and peso shocks.
+
+Because the residual correlation between `PSEI_RET` and `PHP_RET` determines how much the ordering matters, the IRFs are re-estimated under the reverse ordering (PSEI → PHP → GOLD) as a robustness check. Recursive identification is not unique (Lütkepohl, 2005), so conclusions are drawn only from responses that hold under both orderings.
+
+**Forecast-error variance decomposition.** The share of the $h$-step forecast-error variance of variable $j$ attributed to orthogonal shocks in variable $k$ is
+
+$$
+\omega_{jk}(h) = \frac{\sum_{s=0}^{h-1} \left(\mathbf{e}_j' \boldsymbol{\Theta}_s \mathbf{e}_k\right)^2}{\sum_{s=0}^{h-1} \sum_{m=1}^{K} \left(\mathbf{e}_j' \boldsymbol{\Theta}_s \mathbf{e}_m\right)^2}
+\tag{3.10}
+$$
+
+where $\mathbf{e}_j$ is the $j$-th column of $\mathbf{I}_K$. The FEVD inherits the Cholesky ordering, so it is read as a measure of how much each market's shocks matter for *forecasting* the others, not as a causal attribution.
+
+### F. Estimation strategy, lag-length selection, and diagnostic procedures
+
+**Estimation.** Equation (3.4) is estimated by ordinary least squares, one equation at a time, using `vars::VAR()` (Pfaff, 2008). Every equation has the same right-hand-side variables, so equation-by-equation OLS is identical to generalised least squares (GLS) applied to the whole system. It is also equivalent to Gaussian maximum likelihood, and it is consistent and asymptotically normal for a stable VAR (Lütkepohl, 2005). The model includes a constant only. A trend is excluded because the unit-root regressions show no trend in any series, and returns have no reason to trend.
+
+**Lag-length selection.** Candidate orders $p = 1, \ldots, 12$ (up to one year of monthly lags) are compared with `vars::VARselect()`. Every candidate is estimated on the same effective sample, so the information criteria are comparable:
+
+$$
+\begin{aligned}
+\text{AIC}(p) &= \ln\left|\hat{\boldsymbol{\Sigma}}_u(p)\right| + \frac{2pK^2}{T} \\
+\text{HQ}(p)  &= \ln\left|\hat{\boldsymbol{\Sigma}}_u(p)\right| + \frac{2\ln(\ln T)\,pK^2}{T} \\
+\text{SC}(p)  &= \ln\left|\hat{\boldsymbol{\Sigma}}_u(p)\right| + \frac{\ln T\,pK^2}{T}
+\end{aligned}
+\tag{3.11}
+$$
+
+where $\hat{\boldsymbol{\Sigma}}_u(p)$ is the estimated residual covariance matrix of a VAR($p$) and $T$ is the effective sample size (Akaike, 1974; Hannan & Quinn, 1979; Schwarz, 1978). The final prediction error (FPE) is also reported. If the criteria disagree, the Hannan–Quinn (HQ) or Schwarz (SC) choice is preferred, because these criteria are consistent and protect the `r nrow(data_var)`-observation sample from over-parameterisation. That choice is kept only if the residuals pass the serial-correlation tests below. If they fail, $p$ is increased until they pass, since leftover autocorrelation would invalidate the Granger tests.
+
+```{r var-settings}
+# Specification settings shared by the estimation, diagnostics, IRF and FEVD code in Section 4
+var_settings <- list(
+  lag_max     = 12,                                  # candidate lag orders 1..12 (one year of monthly lags)
+  type        = "const",                             # deterministic term: constant only
+  irf_order   = c("GOLD_RET", "PHP_RET", "PSEI_RET"),# Cholesky ordering (most to least exogenous)
+  irf_order_robust = c("PSEI_RET", "PHP_RET", "GOLD_RET"),
+  irf_horizon = 12,                                  # months
+  irf_runs    = 1000,                                # bootstrap replications for 95% bands
+  ci          = 0.95,
+  pt_lags     = 12,                                  # portmanteau test lags
+  bg_lags     = 6,                                   # Breusch-Godfrey / Edgerton-Shukur LM lags
+  arch_lags   = 6                                    # multivariate ARCH-LM lags
+)
+
+tribble(
+  ~`Specification choice`, ~Setting,                                                     ~Reason,
+  "Model",                 "VAR in levels, all three returns endogenous",                paste0("All series I(0) (Table ", tbl_integration, "); research question concerns mutual interaction"),
+  "Deterministic terms",   "Constant only",                                              "Returns have non-zero means but no trend",
+  "Estimator",             "OLS equation by equation (vars::VAR)",                       "Same regressors in every equation, so identical to system GLS",
+  "Lag-order search",      paste0("p = 1 to ", var_settings$lag_max, "; AIC, HQ, SC, FPE"), "One year of monthly dynamics; HQ/SC preferred if criteria disagree",
+  "Lag-order check",       "Increase p if residual autocorrelation remains",             "Valid Granger tests need white-noise errors",
+  "IRF identification",    paste(var_settings$irf_order, collapse = " \u2192 "),             "Global gold price first; peso before equities",
+  "IRF robustness",        paste(var_settings$irf_order_robust, collapse = " \u2192 "),      "Checks sensitivity to the recursive ordering",
+  "IRF horizon and bands", paste0(var_settings$irf_horizon, " months; ", var_settings$irf_runs, " bootstrap runs, 95%"), "Monthly shocks expected to fade within a year"
+) |>
+  research_flextable("Estimation strategy and specification decisions") |>
+  fit_widths(c(1.3, 2.2, 2.8))
+```
+
+**Diagnostic procedures.** The estimated VAR is checked against the assumptions behind Equation (3.4): serially uncorrelated errors, constant error variance, normally distributed errors and stable parameters. Each test, its hypotheses and the planned response to a rejection are listed in the table below.
+
+```{r diagnostic-plan}
+# Diagnostic tests applied in Section 4, with the null hypothesis and the action taken if H0 is rejected
+tribble(
+  ~Diagnostic,                              ~`Null hypothesis (H0)`,                                         ~`R function (vars)`,                                         ~`Reject H0 if`,             ~`Response if rejected`,
+  "Adjusted multivariate portmanteau",      "No residual autocorrelation up to lag 12",                      "serial.test(type = \"PT.adjusted\", lags.pt = 12)",          "p-value < 0.05",            "Increase lag order p",
+  "Breusch\u2013Godfrey LM (Edgerton\u2013Shukur F)", "No residual autocorrelation up to lag 6",                       "serial.test(type = \"ES\", lags.bg = 6)",                    "p-value < 0.05",            "Increase lag order p",
+  "Multivariate ARCH-LM",                   "No conditional heteroskedasticity up to lag 6",                 "arch.test(lags.multi = 6, multivariate.only = TRUE)",        "p-value < 0.05",            "Use heteroskedasticity-robust (HC) covariance in Granger tests; read IRF bands with caution",
+  "Multivariate Jarque\u2013Bera",               "Residuals are multivariate normal",                             "normality.test(multivariate.only = TRUE)",                   "p-value < 0.05",            "OLS stays consistent; rely on bootstrap IRF bands",
+  "Stability (companion roots)",            "\u2014  (condition: all moduli < 1)",                                "roots(var_model)",                                           "Any modulus \u2265 1",           "Revisit specification; VAR would not be stationary",
+  "OLS-CUSUM",                              "Parameters are constant over the sample",                       "stability(type = \"OLS-CUSUM\")",                            "Path crosses 5% bounds",    "Report the break period; interpret with caution or split the sample"
+) |>
+  research_flextable("Diagnostic tests, hypotheses and decision rules") |>
+  fit_widths(c(1.2, 1.4, 1.5, 0.8, 1.4))
+```
+
+The portmanteau statistic (Hosking, 1980) and the LM test (Edgerton & Shukur, 1999) check the white-noise assumption that the Granger tests and IRFs rely on. The ARCH-LM test (Engle, 1982) checks for volatility clustering, which is common in financial returns. If it rejects, the coefficients remain consistent, but conventional standard errors are not, so the Granger tests are repeated with a heteroskedasticity-consistent covariance matrix (`causality(..., vcovHC = ...)`). The Jarque–Bera test (Jarque & Bera, 1987) checks the residuals for fat tails. Non-normality does not bias OLS, but it is the reason the IRF confidence bands are bootstrapped rather than analytical. Finally, the companion-matrix roots verify the stability condition in Equation (3.6), and the OLS-CUSUM test (Ploberger & Krämer, 1992) checks whether the coefficients stay constant over the sample (`r date_span(data_var$DATE)`). Results are reported in Section 4 with the test statistic, p-value and conclusion for each test.
