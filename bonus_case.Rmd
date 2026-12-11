@@ -1,0 +1,164 @@
+---
+title: "Group 1 Case Study — Financial Market Dynamics of Philippine Equity, Peso Exchange-Rate and Gold Returns"
+subtitle: "Applied Time-Series Econometrics"
+author: "Group 1"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{caption}
+  - \captionsetup{labelformat=empty}   # PDF: captions already say "Table n." / "Figure n."
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.path = "figures/generated-",
+                      fig.align = "center", fig.width = 8, fig.height = 4.5)
+```
+
+```{r packages}
+# Install once if needed (only packages that are missing)
+pkgs <- c("vars", "urca", "ARDL", "tseries", "tidyverse", "lubridate", "flextable", "moments")
+install.packages(setdiff(pkgs, rownames(installed.packages())), repos = "https://cloud.r-project.org")
+
+# Load in this order: vars loads MASS, so tidyverse after it keeps dplyr::select()
+# (tidyverse also masks stats::filter() and stats::lag(); write stats::lag() for ts lags later)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+# Fixed seed so any later simulation-based output (e.g. bootstrapped IRF bands) is reproducible
+set.seed(0)
+```
+
+```{r table-helper}
+# Report table: NA blank, whole numbers without decimals, others to 4 places, zebra rows, numbered caption
+table_no <- 0
+research_flextable <- function(x, caption) {
+  table_no <<- table_no + 1
+  fmt <- function(v) ifelse(is.na(v), "",
+                     ifelse(v == round(v) & abs(v) >= 1, formatC(v, format = "f", digits = 0, big.mark = ","),
+                                                          formatC(v, format = "f", digits = 4, big.mark = ",")))
+  num_cols <- names(x)[sapply(x, is.numeric)]
+  flextable(as.data.frame(x)) |>
+    set_formatter(values = setNames(rep(list(fmt), length(num_cols)), num_cols)) |>
+    theme_zebra(odd_header = "#E8EEF4", odd_body = "transparent", even_body = "#F6F8FA") |>
+    fontsize(size = 9.5, part = "all") |>
+    align(align = "left", part = "all") |>
+    set_caption(paste0("Table ", table_no, ". ", caption)) |>
+    set_table_properties(layout = "autofit", width = 1)
+}
+
+# "Mon YYYY to Mon YYYY" label for a vector of dates
+date_span <- function(d) paste(format(range(d), "%b %Y"), collapse = " to ")
+```
+
+## Data Description and Preliminary Analysis
+
+```{r data}
+# Supplied simulated dataset, read as provided; col_select stops if a column is missing
+ret_vars <- c("PSEI_RET", "PHP_RET", "GOLD_RET")
+raw_data <- read_csv("Group_1_Dataset_A.csv", col_select = all_of(c("DATE", ret_vars)))
+head(raw_data) |> research_flextable("First six rows of the supplied data")
+
+# Analysis sample: drop the first row if all returns are 0 (base-period placeholder), drop NAs, add a time index
+data_var <- raw_data |>
+  filter(!(DATE == min(DATE, na.rm = TRUE) & if_all(all_of(ret_vars), ~ .x == 0))) |>
+  drop_na() |>
+  arrange(DATE) |>
+  mutate(Time = row_number())
+
+# Monthly ts object of the three returns, for the time-series packages
+returns_ts <- ts(data_var[ret_vars], frequency = 12,
+                 start = c(year(min(data_var$DATE)), month(min(data_var$DATE))))
+```
+
+### A. Description and operational definition of each variable
+
+```{r variables}
+# Variable names, descriptions and units from the case brief
+tribble(
+  ~Variable,  ~Description,                                ~`Operational definition`,                                               ~Measurement,
+  "DATE",     "Monthly observation date",                  "First day of each month",                                              "YYYY-MM-DD",
+  "PSEI_RET", "Simulated Philippine equity-market return", "Simulated monthly return of the Philippine equity market, in percent", "Percent",
+  "PHP_RET",  "Simulated peso exchange-rate return",       "Simulated monthly return of the peso exchange rate, in percent",       "Percent",
+  "GOLD_RET", "Simulated gold return",                     "Simulated monthly return of gold, in percent",                         "Percent"
+) |>
+  research_flextable("Variable descriptions and operational definitions")
+```
+
+### B. Data frequency, sample period, units of measurement, and source
+
+```{r data-profile}
+# Frequency is "Monthly" only if every gap between consecutive dates is one month
+month_index <- year(data_var$DATE) * 12 + month(data_var$DATE)
+tibble(
+  Item  = c("Source", "Frequency", "Sample period (supplied file)", "Sample period (analysis)",
+            "Observations (supplied file)", "Observations (analysis)", "Missing values", "Units"),
+  Value = c("Simulated data supplied for the course (Group_1_Dataset_A.csv)",
+            if (all(diff(month_index) == 1)) "Monthly" else "Irregular",
+            date_span(raw_data$DATE), date_span(data_var$DATE),
+            nrow(raw_data), nrow(data_var), sum(is.na(raw_data)), "Percent (%)")
+) |>
+  research_flextable("Data frequency, sample period, units and source")
+```
+
+### C. Descriptive statistics
+
+```{r descriptive}
+# Statistics for one series; names become the row labels
+describe <- function(x) c(
+  "Mean" = mean(x), "Median" = median(x), "Trimmed Mean (5%)" = mean(x, trim = 0.05),
+  "Standard Deviation" = sd(x), "Variance" = var(x), "Minimum" = min(x),
+  "Q1" = quantile(x, 0.25, names = FALSE), "Q3" = quantile(x, 0.75, names = FALSE), "Maximum" = max(x),
+  "Range" = diff(range(x)), "Interquartile Range" = IQR(x),
+  "Coefficient of Variation (near-zero mean)" = sd(x) / mean(x),
+  "Skewness" = skewness(x), "Kurtosis (raw; normal = 3)" = kurtosis(x), "Observations" = length(x)
+)
+
+# One column per series, plus the unit of each statistic (variance is in squared percent)
+sapply(data_var[ret_vars], describe) |>
+  as_tibble(rownames = "Statistic") |>
+  add_column(Unit = c(rep("%", 4), "%²", rep("%", 6), "ratio", "none", "none", "count"), .after = "Statistic") |>
+  research_flextable("Descriptive statistics of monthly returns")
+```
+
+### D. Time-series plots of all variables
+
+```{r plot, fig.height=6, fig.cap="Figure 1. Monthly returns of each series"}
+# Long format with each series' sample mean
+returns_long <- data_var |>
+  pivot_longer(all_of(ret_vars), names_to = "Series", values_to = "return",
+               names_transform = \(s) factor(s, levels = ret_vars)) |>   # keeps PSEI, PHP, GOLD order
+  mutate(mean = mean(return), .by = Series)
+
+# Returns with zero line (dotted) and sample mean (dashed red)
+ggplot(returns_long, aes(DATE, return)) +
+  geom_hline(yintercept = 0, linetype = "dotted", color = "grey50") +
+  geom_line(linewidth = 0.3, color = "blue") +
+  geom_line(aes(y = mean), linetype = "dashed", color = "red") +
+  facet_wrap(~Series, ncol = 1, scales = "free_y") +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(subtitle = date_span(data_var$DATE), x = NULL, y = "Return (%)")
+```
+
+```{r plot-combined, fig.cap="Figure 2. Monthly returns of all three series on one axis"}
+# All three series on one axis; plain numeric/matrix inputs because matplot draws only one column of a ts
+matplot(as.numeric(time(returns_ts)), as.matrix(returns_ts), type = "l", lty = 1, col = 1:3,
+        ylim = range(returns_ts) + c(0, 2), xlab = "Year", ylab = "Return (%)")
+legend("top", legend = ret_vars, col = 1:3, lty = 1, bty = "n", horiz = TRUE)
+```
+
+### E. Preliminary patterns, trends, volatility, and notable observations
+
+```{r extremes}
+# Date and size of the largest fall and largest rise in each series
+returns_long |>
+  summarise(.by = Series, `Min date` = format(DATE[which.min(return)], "%b %Y"), `Min value` = min(return),
+                          `Max date` = format(DATE[which.max(return)], "%b %Y"), `Max value` = max(return)) |>
+  research_flextable("Extreme monthly returns (%)")
+```
