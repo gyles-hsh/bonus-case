@@ -1,7 +1,7 @@
 ---
-title: "Group 1 Case Study — Financial Market Dynamics of Philippine Equity, Peso Exchange-Rate and Gold Returns"
+title: "Bonus Case — Financial Market Dynamics of Philippine Equity, Peso Exchange-Rate and Gold Returns"
 subtitle: "Applied Time-Series Econometrics"
-author: "Group 1"
+author: "FINARTS C01 — Group 1"
 date: "`r Sys.Date()`"
 output:
   html_document:
@@ -16,6 +16,11 @@ header-includes:
   - \usepackage{caption}
   - \captionsetup{labelformat=empty}   # PDF: captions already say "Table n." / "Figure n."
 ---
+- Aragon, Enrique Miguel
+- Lim, Andrei Gyles
+- Millares, Brendan
+- Quiazon, Erin
+
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.path = "figures/generated-",
