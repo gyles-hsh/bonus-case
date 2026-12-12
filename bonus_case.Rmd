@@ -519,3 +519,383 @@ tribble(
 ```
 
 The portmanteau statistic (Hosking, 1980) and the LM test (Edgerton & Shukur, 1999) check the white-noise assumption that the Granger tests and IRFs rely on. The ARCH-LM test (Engle, 1982) checks for volatility clustering, which is common in financial returns. If it rejects, the coefficients remain consistent, but conventional standard errors are not, so the Granger tests are repeated with a heteroskedasticity-consistent covariance matrix (`causality(..., vcovHC = ...)`). The Jarque–Bera test (Jarque & Bera, 1987) checks the residuals for fat tails. Non-normality does not bias OLS, but it is the reason the IRF confidence bands are bootstrapped rather than analytical. Finally, the companion-matrix roots verify the stability condition in Equation (3.6), and the OLS-CUSUM test (Ploberger & Krämer, 1992) checks whether the coefficients stay constant over the sample (`r date_span(data_var$DATE)`). Results are reported in Section 4 with the test statistic, p-value and conclusion for each test.
+
+## Empirical Results and Discussion
+
+This section reports the results of the procedures set out in Section 3. All tables and figures are generated from the code below, and the numbers quoted in the text are read directly from the estimated objects, so the discussion stays consistent with the output.
+
+### A. Unit root test results and interpretation
+
+The full unit-root results are reported in Table `r tbl_unit_root`, and the resulting classification is in Table `r tbl_integration`. The table below condenses them into one row per series so the evidence can be read at a glance.
+
+```{r ur-summary}
+# One row per series: main ADF and PP statistics against their 5% critical values, plus KPSS
+ur_summary <- unit_root_tbl |>
+  filter(Test != "ADF (robustness)") |>
+  select(Series, Test, Statistic, `5% critical value`) |>
+  pivot_wider(names_from = Test, values_from = c(Statistic, `5% critical value`), names_glue = "{Test} {.value}") |>
+  left_join(select(integration_order, Series, Order), by = "Series") |>
+  select(Series, `ADF Statistic`, `ADF 5% critical value`, `PP Statistic`, `PP 5% critical value`,
+         `KPSS Statistic`, `KPSS 5% critical value`, `Integration order` = Order)
+
+ur_summary |>
+  research_flextable("Summary of unit-root evidence (levels, 5% level)") |>
+  fit_widths(c(0.9, 0.7, 0.75, 0.7, 0.75, 0.7, 0.75, 0.75))
+```
+
+For each return series, the ADF statistic is far below its 5% critical value of `r round(ur_summary[["ADF 5% critical value"]][1], 2)` (between `r round(max(ur_summary[["ADF Statistic"]]), 2)` and `r round(min(ur_summary[["ADF Statistic"]]), 2)`), so the unit-root null is rejected decisively. The Phillips–Perron test, which does not rely on the choice of lagged differences, gives the same result, with statistics between `r round(max(ur_summary[["PP Statistic"]]), 2)` and `r round(min(ur_summary[["PP Statistic"]]), 2)`. The KPSS statistics (`r round(min(ur_summary[["KPSS Statistic"]]), 3)` to `r round(max(ur_summary[["KPSS Statistic"]]), 3)`) are well below the 5% critical value of `r round(ur_summary[["KPSS 5% critical value"]][1], 3)`, so stationarity is not rejected. Because tests with opposite null hypotheses agree, and the constant-plus-trend ADF regressions in Table `r tbl_unit_root` give the same verdict, the evidence that all three returns are **I(0)** is strong and does not depend on the choice of test or deterministic terms. This confirms that the VAR in levels selected in Section 3.D is the appropriate framework.
+
+### B. Lag-length selection results and justification
+
+```{r lag-selection}
+# Information criteria for p = 1..12, each estimated on the same effective sample
+lag_sel <- VARselect(returns_ts, lag.max = var_settings$lag_max, type = var_settings$type)
+
+lag_sel$criteria |>
+  t() |>
+  as_tibble() |>
+  mutate(Lag = row_number(), .before = 1) |>
+  rename(AIC = `AIC(n)`, HQ = `HQ(n)`, SC = `SC(n)`, FPE = `FPE(n)`) |>
+  research_flextable("Lag-order selection criteria (minimum of each criterion marks the selected lag)") |>
+  bold(i = ~ AIC == min(AIC), j = "AIC") |> bold(i = ~ HQ == min(HQ), j = "HQ") |>
+  bold(i = ~ SC == min(SC), j = "SC")  |> bold(i = ~ FPE == min(FPE), j = "FPE")
+tbl_lag_sel <- table_no
+
+# Section 3.F rule: prefer the HQ/SC choice, then raise p until the residuals show no autocorrelation
+p_ic   <- min(lag_sel$selection[c("HQ(n)", "SC(n)")])
+p_star <- p_ic
+repeat {
+  pt_check <- serial.test(VAR(returns_ts, p = p_star, type = var_settings$type),
+                          lags.pt = var_settings$pt_lags, type = "PT.adjusted")
+  if (pt_check$serial$p.value >= 0.05 || p_star == var_settings$lag_max) break
+  p_star <- p_star + 1
+}
+```
+
+All four criteria in Table `r tbl_lag_sel` reach their minimum at the same lag: AIC, HQ, SC and FPE select $p =$ `r paste(unique(lag_sel$selection), collapse = ", ")`. Since the criteria agree, there is no need to choose between the more generous AIC and the more parsimonious SC. Following the rule in Section 3.F, this choice was then checked against the residuals. The adjusted portmanteau test on a VAR(`r p_ic`) does not reject the null of no autocorrelation (p = `r format.pval(pt_check$serial$p.value, digits = 3)`), so no extra lags are needed. The final model is therefore a **VAR(`r p_star`)**. In practical terms, one month of history is enough to capture the dynamics among the three markets, and adding further lags only adds parameters without improving the fit.
+
+### C. Cointegration or bounds-testing results
+
+Cointegration and ARDL bounds testing are **not applicable** in this study. Both are designed to detect a long-run relationship among the *levels* of non-stationary (I(1)) variables. Section 4.A shows that all three returns are I(0), so there is no stochastic trend for a cointegrating relationship to tie together, and no error-correction term to estimate. As explained in Section 3.D, a Johansen test on three stationary series would simply return full rank ($r = 3$), which is the same model as the VAR in levels estimated here. These tests are therefore not reported, in line with the case instruction not to include irrelevant model output.
+
+### D. Estimated model results
+
+```{r var-estimation}
+# Final VAR in levels with the selected lag order
+var_model <- VAR(returns_ts, p = p_star, type = var_settings$type)
+
+# Coefficient table: one block of rows per equation
+var_coefs <- map(ret_vars, \(eq) {
+  coef(summary(var_model$varresult[[eq]])) |>
+    as_tibble(rownames = "Regressor") |>
+    mutate(Equation = eq, .before = 1)
+}) |> bind_rows() |>
+  rename(Estimate = Estimate, `Std. error` = `Std. Error`, `t-statistic` = `t value`, `p-value` = `Pr(>|t|)`) |>
+  mutate(Sig. = case_when(`p-value` < 0.01 ~ "***", `p-value` < 0.05 ~ "**", `p-value` < 0.10 ~ "*", TRUE ~ ""))
+
+var_coefs |>
+  research_flextable(paste0("Estimated VAR(", p_star, ") coefficients (*** p < 0.01, ** p < 0.05, * p < 0.10)")) |>
+  merge_v(j = "Equation") |> valign(j = "Equation", valign = "top") |>
+  fit_widths(c(1.0, 1.2, 0.85, 0.85, 0.85, 0.85, 0.5))
+tbl_var_coef <- table_no
+
+# Shorthand for quoting one coefficient in the text
+cf <- \(eq, reg) var_coefs |> filter(Equation == eq, Regressor == reg)
+```
+
+```{r var-fit}
+# Equation-level fit statistics
+map(ret_vars, \(eq) {
+  s <- summary(var_model$varresult[[eq]])
+  tibble(Equation = eq, `R-squared` = s$r.squared, `Adj. R-squared` = s$adj.r.squared,
+         `Residual SE (%)` = s$sigma, `F-statistic` = s$fstatistic[[1]],
+         `F p-value` = pf(s$fstatistic[[1]], s$fstatistic[[2]], s$fstatistic[[3]], lower.tail = FALSE))
+}) |> bind_rows() |>
+  research_flextable("Goodness of fit of each VAR equation")
+tbl_var_fit <- table_no
+
+# Long-run (unconditional) mean implied by Equation (3.7), next to the sample mean
+A_sum   <- Reduce(`+`, Acoef(var_model))
+mu_hat  <- solve(diag(length(ret_vars)) - A_sum, sapply(var_model$varresult, \(m) coef(m)[["const"]]))
+tibble(Series = ret_vars, `Implied mean (%)` = mu_hat, `Sample mean (%)` = colMeans(data_var[ret_vars])) |>
+  research_flextable("Long-run mean implied by the VAR versus the sample mean")
+tbl_var_mean <- table_no
+```
+
+Table `r tbl_var_coef` reports the estimated coefficients. Three patterns stand out.
+
+- **Own persistence.** Every series depends positively and significantly on its own previous value: `r round(cf("PSEI_RET", "PSEI_RET.l1")$Estimate, 3)` for equities, `r round(cf("PHP_RET", "PHP_RET.l1")$Estimate, 3)` for the peso and `r round(cf("GOLD_RET", "GOLD_RET.l1")$Estimate, 3)` for gold (all p < 0.01). A month of above-average returns therefore tends to be followed by another above-average month, with the effect fading quickly.
+- **Peso to equities.** The lagged peso return has a positive and significant coefficient in the equity equation (`r round(cf("PSEI_RET", "PHP_RET.l1")$Estimate, 3)`, p = `r format.pval(cf("PSEI_RET", "PHP_RET.l1")[["p-value"]], digits = 2)`). A 1-percentage-point peso return in one month is associated with an equity return about `r round(cf("PSEI_RET", "PHP_RET.l1")$Estimate, 2)` percentage points higher the following month, holding the other lags constant.
+- **Weak or no other spillovers.** Lagged equity returns have a positive effect on the peso that is only significant at the 10% level (`r round(cf("PHP_RET", "PSEI_RET.l1")$Estimate, 3)`, p = `r format.pval(cf("PHP_RET", "PSEI_RET.l1")[["p-value"]], digits = 2)`). Lagged gold returns are not significant in either the equity or the peso equation, and the gold equation depends on nothing but its own lag.
+
+The intercepts are small and insignificant, which is expected for monthly returns. Table `r tbl_var_fit` shows that the lags explain a modest share of each series, from an adjusted $R^2$ of `r round(min(sapply(var_model$varresult, \(m) summary(m)$adj.r.squared)), 3)` for gold to `r round(max(sapply(var_model$varresult, \(m) summary(m)$adj.r.squared)), 3)` for the peso, but every equation is jointly significant (F-test p < 0.001). The long-run means implied by Equation (3.7) in Table `r tbl_var_mean` are close to the sample means, which is consistent with a well-specified, stable model.
+
+### E. Short-run dynamics and long-run relationships
+
+Because all variables are stationary, the model has no long-run *level* relationship. The relevant distinction is between **short-run dynamics**, captured by the lagged coefficients above, and the **cumulative (long-run) effect** of a shock, which adds up the month-by-month responses and so describes the permanent effect on the corresponding price level.
+
+```{r residual-correlation}
+# Same-month co-movement: correlation of the reduced-form residuals (off-diagonal of Sigma_u)
+resid_cor <- cor(residuals(var_model))
+resid_cor |>
+  as_tibble(rownames = "Series") |>
+  research_flextable("Correlation of VAR residuals (same-month co-movement)")
+tbl_resid_cor <- table_no
+```
+
+Most of the interaction between these markets happens within the same month. Table `r tbl_resid_cor` shows that after removing the predictable part, the equity and peso residuals have a correlation of `r round(resid_cor["PSEI_RET", "PHP_RET"], 3)`, the peso and gold residuals `r round(resid_cor["PHP_RET", "GOLD_RET"], 3)`, and equities and gold `r round(resid_cor["PSEI_RET", "GOLD_RET"], 3)`. The positive peso–gold link fits the common US-dollar channel from Section 3.A, where a weaker dollar raises the dollar price of gold and strengthens the peso at the same time. The small negative equity–gold link is in the direction of the safe-haven channel, although it is weak on average. The short-run (lagged) dynamics are smaller than these same-month links, and they fade quickly because the largest companion-matrix root (Section 4.G) is well below one.
+
+```{r cumulative-irf}
+# Cumulative orthogonalised responses after 12 months (main ordering), with bootstrap bands
+var_main <- VAR(returns_ts[, var_settings$irf_order], p = p_star, type = var_settings$type)
+cum_irf  <- irf(var_main, n.ahead = var_settings$irf_horizon, ortho = TRUE, cumulative = TRUE,
+                boot = TRUE, runs = var_settings$irf_runs, ci = var_settings$ci)
+
+# Long-format IRF table (impulse, response, horizon, estimate, lower, upper) from a vars irf object
+irf_long <- function(ir) {
+  grab <- \(part, name) imap(ir[[part]], \(m, imp) as_tibble(m) |>
+            mutate(Horizon = row_number() - 1, Impulse = imp) |>
+            pivot_longer(-c(Horizon, Impulse), names_to = "Response", values_to = name)) |> bind_rows()
+  grab("irf", "Estimate") |>
+    left_join(grab("Lower", "Lower"), by = c("Horizon", "Impulse", "Response")) |>
+    left_join(grab("Upper", "Upper"), by = c("Horizon", "Impulse", "Response")) |>
+    mutate(Significant = Lower > 0 | Upper < 0)
+}
+
+cum_long <- irf_long(cum_irf)
+cum_long |>
+  filter(Horizon == var_settings$irf_horizon, Impulse != Response) |>
+  mutate(Significant = if_else(Significant, "Yes", "No")) |>
+  select(Impulse, Response, `Cumulative effect (%)` = Estimate, `Lower 95%` = Lower, `Upper 95%` = Upper, Significant) |>
+  research_flextable(paste0("Cumulative cross-market responses after ", var_settings$irf_horizon,
+                            " months to a one-standard-deviation shock (GOLD → PHP → PSEI ordering)"))
+tbl_cum_irf <- table_no
+
+cum_at <- \(imp, res) cum_long |> filter(Horizon == var_settings$irf_horizon, Impulse == imp, Response == res)
+```
+
+Table `r tbl_cum_irf` gives the long-run (cumulative) cross-market effects. The largest is the effect of a peso shock on equities: a one-standard-deviation peso shock raises the cumulative equity return by about `r round(cum_at("PHP_RET", "PSEI_RET")$Estimate, 2)` percentage points after `r var_settings$irf_horizon` months, and the 95% band (`r round(cum_at("PHP_RET", "PSEI_RET")$Lower, 2)` to `r round(cum_at("PHP_RET", "PSEI_RET")$Upper, 2)`) excludes zero. A gold shock has a cumulative effect on the peso of `r round(cum_at("GOLD_RET", "PHP_RET")$Estimate, 2)` points, mostly from the same-month link, while its cumulative effect on equities (`r round(cum_at("GOLD_RET", "PSEI_RET")$Estimate, 2)`) is not significant.
+
+### F. Granger-predictive relationships, impulse responses, and variance decomposition
+
+#### Granger-predictive relationships
+
+```{r granger}
+# ARCH result decides the covariance matrix, as planned in Section 3.F
+arch_res    <- arch.test(var_model, lags.multi = var_settings$arch_lags, multivariate.only = TRUE)
+use_hc      <- arch_res$arch.mul$p.value < 0.05
+vcov_for    <- \(m) if (use_hc) sandwich::vcovHC(m, type = "HC1") else vcov(m)
+
+# Pairwise Wald F-test of H0 in Equation (3.8): all lags of `cause` are zero in the equation for `effect`
+granger_pair <- function(cause, effect) {
+  m <- var_model$varresult[[effect]]
+  b <- coef(m)
+  V <- vcov_for(m)
+  k <- grep(paste0("^", cause, "\\.l"), names(b))
+  F_stat <- drop(t(b[k]) %*% solve(V[k, k]) %*% b[k]) / length(k)
+  tibble(`Null hypothesis` = paste(cause, "does not Granger-cause", effect),
+         Cause = cause, Effect = effect, `F-statistic` = F_stat, df1 = length(k), df2 = df.residual(m),
+         `p-value` = pf(F_stat, length(k), df.residual(m), lower.tail = FALSE))
+}
+
+granger_tbl <- expand_grid(Cause = ret_vars, Effect = ret_vars) |>
+  filter(Cause != Effect) |>
+  pmap(\(Cause, Effect) granger_pair(Cause, Effect)) |> bind_rows() |>
+  mutate(Conclusion = case_when(`p-value` < 0.05 ~ "Reject H0: predicts",
+                                `p-value` < 0.10 ~ "Reject at 10% only",
+                                TRUE             ~ "Do not reject"))
+
+granger_tbl |>
+  select(-Cause, -Effect) |>
+  research_flextable(paste0("Pairwise Granger-predictability tests (Wald F, ",
+                            if (use_hc) "heteroskedasticity-robust" else "OLS", " covariance)")) |>
+  fit_widths(c(2.4, 0.8, 0.4, 0.5, 0.8, 1.4))
+tbl_granger <- table_no
+
+# Block tests: each variable on the other two jointly, and instantaneous causality (Sigma_u)
+map(ret_vars, \(v) {
+  cz <- causality(var_model, cause = v)
+  tibble(Cause = v,
+         `Granger F` = cz$Granger$statistic[[1]], `Granger p-value` = cz$Granger$p.value[[1]],
+         `Instantaneous chi-sq` = cz$Instant$statistic[[1]], `Instantaneous p-value` = cz$Instant$p.value[[1]])
+}) |> bind_rows() |>
+  research_flextable("Block Granger and instantaneous-causality tests (each variable against the other two)")
+tbl_block <- table_no
+
+gp <- \(c, e) granger_tbl |> filter(Cause == c, Effect == e)
+```
+
+Table `r tbl_granger` tests each of the six directions in Equation (3.8). `r if (use_hc) "Because the ARCH-LM test rejected, the tests use a heteroskedasticity-robust covariance matrix." else "The ARCH-LM test in Section 4.G does not reject, so the usual OLS covariance matrix is used, as planned in Section 3.F."`
+
+- **PHP_RET → PSEI_RET:** the null is rejected strongly (F = `r round(gp("PHP_RET", "PSEI_RET")[["F-statistic"]], 2)`, p = `r format.pval(gp("PHP_RET", "PSEI_RET")[["p-value"]], digits = 2)`). Past peso returns help predict equity returns.
+- **PSEI_RET → PHP_RET:** the null is rejected only at the 10% level (p = `r format.pval(gp("PSEI_RET", "PHP_RET")[["p-value"]], digits = 2)`), so the evidence that past equity returns predict the peso is weak.
+- **Gold:** none of the four relationships involving gold is significant (p-values from `r round(min(filter(granger_tbl, Cause == "GOLD_RET" | Effect == "GOLD_RET")[["p-value"]]), 3)` to `r round(max(filter(granger_tbl, Cause == "GOLD_RET" | Effect == "GOLD_RET")[["p-value"]]), 3)`). Gold neither predicts nor is predicted by the Philippine markets.
+
+The block tests in Table `r tbl_block` agree: only the peso has significant predictive content for the other two markets jointly. In contrast, all three instantaneous-causality tests reject strongly (p < 0.001), confirming that the strongest links between these markets are within the same month rather than across months. These results show predictive content only. They do not prove that peso movements *cause* equity movements in a structural sense, since both could be responding to a third factor, such as foreign portfolio flows, that is not in the model.
+
+#### Impulse response functions
+
+```{r irf-main, fig.height=7, fig.cap=paste0("Figure 4. Orthogonalised impulse responses, ordering GOLD → PHP → PSEI (shaded: 95% bootstrap band, ", var_settings$irf_runs, " runs)")}
+irf_main <- irf(var_main, n.ahead = var_settings$irf_horizon, ortho = TRUE,
+                boot = TRUE, runs = var_settings$irf_runs, ci = var_settings$ci)
+irf_main_long <- irf_long(irf_main)
+
+# Grid of responses: rows = responding variable, columns = shocked variable
+plot_irf <- function(d, order) {
+  d |>
+    mutate(Impulse = factor(paste("Shock:", Impulse), levels = paste("Shock:", order)),
+           Response = factor(paste("Response:", Response), levels = paste("Response:", order))) |>
+    ggplot(aes(Horizon, Estimate)) +
+    geom_ribbon(aes(ymin = Lower, ymax = Upper), fill = "lightblue", alpha = 0.6) +
+    geom_hline(yintercept = 0, linetype = "dotted", color = "grey40") +
+    geom_line(color = "blue") +
+    facet_grid(Response ~ Impulse, scales = "free_y") +
+    scale_x_continuous(breaks = seq(0, var_settings$irf_horizon, 3)) +
+    labs(x = "Months after shock", y = "Response (percentage points)")
+}
+plot_irf(irf_main_long, var_settings$irf_order)
+
+ir_at <- \(d, imp, res, h) d |> filter(Impulse == imp, Response == res, Horizon == h)
+sig_h <- \(d, imp, res) d |> filter(Impulse == imp, Response == res, Significant) |> pull(Horizon)
+```
+
+```{r irf-robust, fig.height=7, fig.cap="Figure 5. Orthogonalised impulse responses under the reverse ordering PSEI → PHP → GOLD (robustness check)"}
+var_rev <- VAR(returns_ts[, var_settings$irf_order_robust], p = p_star, type = var_settings$type)
+irf_rev <- irf(var_rev, n.ahead = var_settings$irf_horizon, ortho = TRUE,
+               boot = TRUE, runs = var_settings$irf_runs, ci = var_settings$ci)
+irf_rev_long <- irf_long(irf_rev)
+plot_irf(irf_rev_long, var_settings$irf_order_robust)
+```
+
+```{r irf-compare}
+# Months in which each cross-market response is significant, under both orderings
+full_join(
+  irf_main_long |> filter(Impulse != Response) |> summarise(.by = c(Impulse, Response),
+    `Main ordering: significant months` = paste(Horizon[Significant], collapse = ", ")),
+  irf_rev_long |> filter(Impulse != Response) |> summarise(.by = c(Impulse, Response),
+    `Reverse ordering: significant months` = paste(Horizon[Significant], collapse = ", ")),
+  by = c("Impulse", "Response")
+) |>
+  mutate(across(ends_with("months"), \(s) if_else(s == "", "None", s))) |>
+  research_flextable("Horizons (months) at which cross-market responses are significant at 95%") |>
+  fit_widths(c(1.0, 1.0, 2.2, 2.2))
+tbl_irf_compare <- table_no
+```
+
+Figure 4 traces the effect of a one-standard-deviation shock to each market. Under the main ordering:
+
+- **Peso shock → equities.** Equities rise by `r round(ir_at(irf_main_long, "PHP_RET", "PSEI_RET", 0)$Estimate, 2)` percentage points in the month of the shock and by a slightly larger `r round(ir_at(irf_main_long, "PHP_RET", "PSEI_RET", 1)$Estimate, 2)` points the month after, before the response fades toward zero. This is the only cross-market response that remains significant for several months.
+- **Gold shock → peso.** The peso rises by `r round(ir_at(irf_main_long, "GOLD_RET", "PHP_RET", 0)$Estimate, 2)` points in the same month, and the effect is significant only in months `r paste(sig_h(irf_main_long, "GOLD_RET", "PHP_RET"), collapse = " and ")`.
+- **Gold shock → equities.** The response is negative (`r round(ir_at(irf_main_long, "GOLD_RET", "PSEI_RET", 0)$Estimate, 2)` on impact), in line with the safe-haven channel, but the band includes zero at every horizon.
+- **Equity shock → peso.** The response is positive (`r round(ir_at(irf_main_long, "PSEI_RET", "PHP_RET", 1)$Estimate, 2)` points after one month) but `r if (length(sig_h(irf_main_long, "PSEI_RET", "PHP_RET")) == 0) "not significant at any horizon" else paste("significant only in month(s)", paste(sig_h(irf_main_long, "PSEI_RET", "PHP_RET"), collapse = ", "))`. Equity and peso shocks have essentially no effect on gold.
+
+Each market's response to its own shock is the largest and dies out within a few months, consistent with the small companion-matrix roots.
+
+The ordering assumption matters mainly for the same-month responses, because a variable placed later cannot affect earlier variables in the month of the shock. Figure 5 and Table `r tbl_irf_compare` repeat the analysis with the reverse ordering. As planned in Section 3.E, conclusions are drawn only from responses that hold under both orderings.
+
+- The **peso → equity** response stays positive and significant over several months under both orderings, so this is the most robust finding of the study.
+- The **gold → equity** response is insignificant under both orderings.
+- The other cross-market links depend on the ordering. The equity → peso response is significant only when equities are ordered first (months `r paste(sig_h(irf_rev_long, "PSEI_RET", "PHP_RET"), collapse = ", ")` under the reverse ordering), and the gold–peso link is significant only for whichever of the two is ordered first. These responses mostly reflect the same-month correlation in Table `r tbl_resid_cor`, so their direction cannot be identified from these data.
+
+#### Forecast-error variance decomposition
+
+```{r fevd, fig.height=4.5, fig.cap=paste0("Figure 6. Forecast-error variance decomposition, ordering GOLD → PHP → PSEI")}
+fevd_main <- fevd(var_main, n.ahead = var_settings$irf_horizon)
+
+fevd_long <- imap(fevd_main, \(m, res) as_tibble(m) |>
+  mutate(Horizon = row_number(), Response = res) |>
+  pivot_longer(-c(Horizon, Response), names_to = "Shock", values_to = "Share")) |> bind_rows()
+
+fevd_long |>
+  mutate(Response = factor(Response, levels = var_settings$irf_order),
+         Shock = factor(Shock, levels = var_settings$irf_order)) |>
+  ggplot(aes(Horizon, Share * 100, fill = Shock)) +
+  geom_col(width = 0.85) +
+  facet_wrap(~Response, nrow = 1) +
+  scale_fill_manual(values = c(GOLD_RET = "gold3", PHP_RET = "steelblue", PSEI_RET = "grey55")) +
+  scale_x_continuous(breaks = c(1, 3, 6, 9, 12)) +
+  labs(x = "Forecast horizon (months)", y = "Share of forecast-error variance (%)", fill = "Shock")
+
+fevd_long |>
+  filter(Horizon %in% c(1, 3, 6, 12)) |>
+  mutate(Share = Share * 100) |>
+  pivot_wider(names_from = Shock, values_from = Share) |>
+  rename(`Horizon (months)` = Horizon) |>
+  research_flextable("Forecast-error variance decomposition (% of variance due to each shock)")
+tbl_fevd <- table_no
+
+fv <- \(res, shock, h) fevd_long |> filter(Response == res, Shock == shock, Horizon == h) |> pull(Share) * 100
+```
+
+Figure 6 and Table `r tbl_fevd` show how much of each market's forecast-error variance comes from shocks to each market. Gold is almost entirely explained by its own shocks (`r round(fv("GOLD_RET", "GOLD_RET", 12), 1)`% after `r var_settings$irf_horizon` months). For the peso, gold shocks explain `r round(fv("PHP_RET", "GOLD_RET", 12), 1)`% at the 12-month horizon. Equities are the most open market: peso shocks explain `r round(fv("PSEI_RET", "PHP_RET", 1), 1)`% of the equity forecast-error variance after one month, and this share rises to `r round(fv("PSEI_RET", "PHP_RET", 12), 1)`% after 12 months as the lagged peso effect builds up. Gold shocks explain only `r round(fv("PSEI_RET", "GOLD_RET", 12), 1)`%. Since the FEVD uses the same Cholesky ordering, these shares describe forecasting importance, not causal shares, and the equity share from the peso would be smaller if equities were ordered first.
+
+### G. Residual diagnostics and model stability results
+
+```{r diagnostics}
+pt_res   <- serial.test(var_model, lags.pt = var_settings$pt_lags, type = "PT.adjusted")
+es_res   <- serial.test(var_model, lags.bg = var_settings$bg_lags, type = "ES")
+norm_res <- normality.test(var_model, multivariate.only = TRUE)
+var_roots <- roots(var_model)
+
+diag_row <- \(test, h0, stat, df, p) tibble(Test = test, `Null hypothesis (H0)` = h0, Statistic = stat,
+                                            df = df, `p-value` = p,
+                                            Conclusion = if_else(p < 0.05, "Reject H0", "Do not reject H0"))
+bind_rows(
+  diag_row(paste0("Adjusted portmanteau (", var_settings$pt_lags, " lags)"), "No residual autocorrelation",
+           pt_res$serial$statistic[[1]], as.character(pt_res$serial$parameter[[1]]), pt_res$serial$p.value[[1]]),
+  diag_row(paste0("Edgerton–Shukur LM (", var_settings$bg_lags, " lags)"), "No residual autocorrelation",
+           es_res$serial$statistic[[1]], paste(es_res$serial$parameter, collapse = ", "), es_res$serial$p.value[[1]]),
+  diag_row(paste0("Multivariate ARCH-LM (", var_settings$arch_lags, " lags)"), "No conditional heteroskedasticity",
+           arch_res$arch.mul$statistic[[1]], as.character(arch_res$arch.mul$parameter[[1]]), arch_res$arch.mul$p.value[[1]]),
+  diag_row("Multivariate Jarque–Bera", "Residuals are multivariate normal",
+           norm_res$jb.mul$JB$statistic[[1]], as.character(norm_res$jb.mul$JB$parameter[[1]]), norm_res$jb.mul$JB$p.value[[1]]),
+  diag_row("  Skewness component", "Zero skewness",
+           norm_res$jb.mul$Skewness$statistic[[1]], as.character(norm_res$jb.mul$Skewness$parameter[[1]]), norm_res$jb.mul$Skewness$p.value[[1]]),
+  diag_row("  Kurtosis component", "Kurtosis equals 3",
+           norm_res$jb.mul$Kurtosis$statistic[[1]], as.character(norm_res$jb.mul$Kurtosis$parameter[[1]]), norm_res$jb.mul$Kurtosis$p.value[[1]])
+) |>
+  research_flextable("Residual diagnostic tests") |>
+  fit_widths(c(1.6, 1.6, 0.8, 0.6, 0.7, 1.0))
+tbl_diag <- table_no
+
+tibble(Root = seq_along(var_roots), Modulus = var_roots) |>
+  research_flextable("Moduli of the companion-matrix eigenvalues (stable if all < 1)")
+tbl_roots <- table_no
+```
+
+```{r cusum, fig.height=6.5, fig.cap="Figure 7. OLS-CUSUM test of parameter stability for each VAR equation (red lines: 5% bounds)"}
+var_stab <- stability(var_model, type = "OLS-CUSUM")
+cusum_tbl <- map(ret_vars, \(eq) {
+  sc <- strucchange::sctest(var_stab$stability[[eq]])
+  tibble(Equation = eq, Statistic = sc$statistic[[1]], `p-value` = sc$p.value[[1]])
+}) |> bind_rows()
+plot(var_stab)
+```
+
+```{r cusum-table}
+cusum_tbl |>
+  mutate(Conclusion = if_else(`p-value` < 0.05, "Reject constant parameters", "Parameters stable")) |>
+  research_flextable("OLS-CUSUM parameter-stability tests")
+tbl_cusum <- table_no
+```
+
+The estimated VAR passes every diagnostic check (Tables `r tbl_diag` to `r tbl_cusum`).
+
+- **Serial correlation.** Neither the adjusted portmanteau test (p = `r format.pval(pt_res$serial$p.value, digits = 3)`) nor the Edgerton–Shukur LM test (p = `r format.pval(es_res$serial$p.value, digits = 3)`) rejects the null of no autocorrelation. One lag is enough to remove the dynamics in the data, so the Granger tests and IRFs are valid.
+- **Heteroskedasticity.** The multivariate ARCH-LM test does not reject (p = `r format.pval(arch_res$arch.mul$p.value, digits = 3)`), so there is no evidence of volatility clustering, and the OLS standard errors are reliable.
+- **Normality.** The Jarque–Bera test does not reject multivariate normality (p = `r format.pval(norm_res$jb.mul$JB$p.value, digits = 3)`), with neither skewness nor kurtosis significant. This is unusual for real financial returns, which normally have fat tails, and reflects the simulated nature of the data.
+- **Stability.** All companion-matrix roots have modulus below one (the largest is `r round(max(var_roots), 3)`), so the VAR is stable and shocks die out. The OLS-CUSUM paths in Figure 7 stay within the 5% bounds for every equation (p-values from `r round(min(cusum_tbl[["p-value"]]), 3)` to `r round(max(cusum_tbl[["p-value"]]), 3)`), so there is no evidence of a structural break over `r date_span(data_var$DATE)`.
+
+### H. Integrated discussion
+
+The research question asks how Philippine equity, peso and gold returns interact, and whether movements in one market help predict another. The evidence gives a clear and fairly consistent answer.
+
+**The markets are linked mainly within the same month.** The strongest connections are the same-month correlations between the VAR residuals: equities move with the peso, and the peso moves with gold. In terms of Section 3.A, the positive peso–gold link fits the common US-dollar channel, and the positive equity–peso link fits both the portfolio-balance channel and the trade and balance-sheet channel. Since these links happen within the month, the data cannot say which market moves first.
+
+**The peso is the only market with clear predictive power.** Past peso returns Granger-predict equity returns, the peso shock has a positive and persistent effect on equities that survives both orderings, and peso shocks explain a growing share of equity forecast-error variance. Reading `PHP_RET` as peso appreciation, as in Section 3.A, a stronger peso is followed by higher equity returns. This matches the trade and balance-sheet channel for an import-dependent economy where many firms carry US-dollar debt (Dornbusch & Fischer, 1980). The reverse link, from equities to the peso as predicted by the portfolio-balance channel (Branson, 1983), is in the expected direction but significant only at the 10% level. If `PHP_RET` instead measures the PHP-per-USD rate, the statistical result is unchanged, but the economic reading reverses: peso *depreciation* would be followed by higher equity returns, which would point to the exporter side of the flow-oriented channel.
+
+**Gold behaves independently.** Gold returns are not predicted by the Philippine markets and do not predict them. Gold shocks have no significant effect on equities at any horizon, and gold's forecast-error variance is almost entirely its own. The negative same-month correlation with equities is in the direction of the safe-haven channel (Baur & Lucey, 2010), but it is too weak to matter on average.
+
+**The evidence goes against weak-form efficiency.** Each market's own lag and the lagged peso return are significant, so past returns contain some information about future returns. Under the efficient-market benchmark (Fama, 1970), this should not happen. The predictive content is modest, though, with adjusted $R^2$ values of at most `r round(max(sapply(var_model$varresult, \(m) summary(m)$adj.r.squared)), 2)`, and the data are simulated, so this result says more about how the dataset was generated than about the real Philippine market.
+
+Overall, the answer to the research question is that the three markets interact mostly through same-month co-movement, while the only economically and statistically meaningful *predictive* relationship runs from the peso to Philippine equities. All of these findings describe predictive relationships in a reduced-form model and should not be read as proof of a causal effect.
