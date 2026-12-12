@@ -43,8 +43,8 @@ set.seed(0)
 ```{r table-helper}
 # Report table: NA blank, whole numbers without decimals, others to 4 places, zebra rows, numbered caption
 table_no <- 0
-research_flextable <- function(x, caption) {
-  table_no <<- table_no + 1
+research_flextable <- function(x, caption, numbered = TRUE) {
+  if (numbered) table_no <<- table_no + 1   # unnumbered tables keep the paper's Table 1, 2, ... in step
   fmt <- function(v) ifelse(is.na(v), "",
                      ifelse(v == round(v) & abs(v) >= 1, formatC(v, format = "f", digits = 0, big.mark = ","),
                                                           formatC(v, format = "f", digits = 4, big.mark = ",")))
@@ -54,12 +54,15 @@ research_flextable <- function(x, caption) {
     theme_zebra(odd_header = "#E8EEF4", odd_body = "transparent", even_body = "#F6F8FA") |>
     fontsize(size = 9.5, part = "all") |>
     align(align = "left", part = "all") |>
-    set_caption(paste0("Table ", table_no, ". ", caption)) |>
+    set_caption(if (numbered) paste0("Table ", table_no, ". ", caption) else caption) |>
     set_table_properties(layout = "autofit", width = 1)
 }
 
 # "Mon YYYY to Mon YYYY" label for a vector of dates
 date_span <- function(d) paste(format(range(d), "%b %Y"), collapse = " to ")
+
+# Number with a fixed count of decimals for inline text (keeps trailing zeros, e.g. 2.10)
+fixed <- function(x, digits) formatC(x, format = "f", digits = digits)
 ```
 
 ## Data Description and Preliminary Analysis
@@ -68,7 +71,7 @@ date_span <- function(d) paste(format(range(d), "%b %Y"), collapse = " to ")
 # Supplied simulated dataset, read as provided; col_select stops if a column is missing
 ret_vars <- c("PSEI_RET", "PHP_RET", "GOLD_RET")
 raw_data <- read_csv("Group_1_Dataset_A.csv", col_select = all_of(c("DATE", ret_vars)))
-head(raw_data) |> research_flextable("First six rows of the supplied data")
+head(raw_data) |> research_flextable("First six rows of the supplied data", numbered = FALSE)
 
 # Analysis sample: drop the first row if all returns are 0 (base-period placeholder), drop NAs, add a time index
 data_var <- raw_data |>
@@ -96,6 +99,8 @@ tribble(
   research_flextable("Variable descriptions and operational definitions")
 ```
 
+All three returns are monthly and in percent. A positive `PHP_RET` is read as a rise in the value of the peso (Section 3.A).
+
 ### B. Data frequency, sample period, units of measurement, and source
 
 ```{r data-profile}
@@ -112,6 +117,8 @@ tibble(
   research_flextable("Data frequency, sample period, units and source")
 ```
 
+The data are **simulated**. The all-zero first row (`r format(min(raw_data$DATE), "%B %Y")`) is a base-period placeholder and is dropped, leaving `r nrow(data_var)` observations.
+
 ### C. Descriptive statistics
 
 ```{r descriptive}
@@ -126,15 +133,18 @@ describe <- function(x) c(
 )
 
 # One column per series, plus the unit of each statistic (variance is in squared percent)
-sapply(data_var[ret_vars], describe) |>
+desc <- sapply(data_var[ret_vars], describe)
+desc |>
   as_tibble(rownames = "Statistic") |>
   add_column(Unit = c(rep("%", 4), "%²", rep("%", 6), "ratio", "none", "none", "count"), .after = "Statistic") |>
   research_flextable("Descriptive statistics of monthly returns")
 ```
 
+All three returns have small positive means (`r fixed(min(desc["Mean", ]), 2)`% to `r fixed(max(desc["Mean", ]), 2)`%) and similar volatility (standard deviation `r fixed(min(desc["Standard Deviation", ]), 2)`% to `r fixed(max(desc["Standard Deviation", ]), 2)`%). Skewness near 0 and kurtosis near 3 show near-normal returns with no fat tails, as expected for simulated data.
+
 ### D. Time-series plots of all variables
 
-```{r plot, fig.height=6, fig.cap="Figure 1. Monthly returns of each series"}
+```{r plot, fig.height=6, fig.cap="Figure 1. Monthly returns of each series (dotted line: zero; dashed red line: sample mean)"}
 # Long format with each series' sample mean
 returns_long <- data_var |>
   pivot_longer(all_of(ret_vars), names_to = "Series", values_to = "return",
@@ -158,6 +168,24 @@ matplot(as.numeric(time(returns_ts)), as.matrix(returns_ts), type = "l", lty = 1
 legend("top", legend = ret_vars, col = 1:3, lty = 1, bty = "n", horiz = TRUE)
 ```
 
+```{r persistence}
+# Persistence: lag-1 autocorrelation, Ljung-Box test over 12 lags, and the longest run of same-sign returns
+persistence <- map(ret_vars, \(v) {
+  x <- data_var[[v]]
+  runs <- rle(sign(x)); k <- which.max(runs$lengths); last <- sum(runs$lengths[1:k])
+  tibble(Series = v, `Lag-1 autocorrelation` = acf(x, plot = FALSE)$acf[2],
+         `Ljung–Box Q(12) p-value` = Box.test(x, lag = 12, type = "Ljung-Box")$p.value,
+         `Longest same-sign run (months)` = runs$lengths[k],
+         Direction = if_else(runs$values[k] > 0, "Positive", "Negative"),
+         Period = date_span(data_var$DATE[(last - runs$lengths[k] + 1):last]))
+}) |> bind_rows()
+persistence |>
+  mutate(across(`Ljung–Box Q(12) p-value`, \(p) if_else(p < 1e-4, "< 0.0001", fixed(p, 4)))) |>   # no "0.0000"
+  research_flextable("Persistence of monthly returns")
+```
+
+No series shows a trend; each fluctuates around a small positive mean, consistent with stationarity (tested in Section 3). All three returns are persistent (lag-1 autocorrelation `r fixed(min(persistence[["Lag-1 autocorrelation"]]), 2)` to `r fixed(max(persistence[["Lag-1 autocorrelation"]]), 2)`, Ljung–Box p ≤ `r fixed(max(persistence[["Ljung–Box Q(12) p-value"]]), 3)`), with same-sign runs of up to `r max(persistence[["Longest same-sign run (months)"]])` months.
+
 ### E. Preliminary patterns, trends, volatility, and notable observations
 
 ```{r extremes}
@@ -166,7 +194,22 @@ returns_long |>
   summarise(.by = Series, `Min date` = format(DATE[which.min(return)], "%b %Y"), `Min value` = min(return),
                           `Max date` = format(DATE[which.max(return)], "%b %Y"), `Max value` = max(return)) |>
   research_flextable("Extreme monthly returns (%)")
+
+# Same-month co-movement: correlation matrix of the returns
+ret_cor <- cor(data_var[ret_vars])
+ret_cor |>
+  as_tibble(rownames = "Series") |>
+  research_flextable("Correlation matrix of monthly returns")
+
+# Volatility over time: standard deviation of each series by calendar year
+yearly_sd <- returns_long |>
+  mutate(Year = format(DATE, "%Y")) |>
+  summarise(.by = c(Year, Series), sd = sd(return)) |>
+  pivot_wider(names_from = Series, values_from = sd)
+yearly_sd |> research_flextable("Yearly standard deviation of monthly returns (%)")
 ```
+
+The six extreme months are all different, so they do not mark a single episode. Equities and the peso tend to move together (correlation `r fixed(ret_cor["PSEI_RET", "PHP_RET"], 2)`), while gold is mildly correlated with the peso (`r fixed(ret_cor["PHP_RET", "GOLD_RET"], 2)`) and nearly uncorrelated with equities (`r fixed(ret_cor["PSEI_RET", "GOLD_RET"], 2)`). Yearly standard deviations range from `r fixed(min(yearly_sd$PSEI_RET), 2)`% to `r fixed(max(yearly_sd$PSEI_RET), 2)`% for equities, `r fixed(min(yearly_sd$PHP_RET), 2)`% to `r fixed(max(yearly_sd$PHP_RET), 2)`% for the peso and `r fixed(min(yearly_sd$GOLD_RET), 2)`% to `r fixed(max(yearly_sd$GOLD_RET), 2)`% for gold.
 
 
 ## Econometric Methodology
@@ -183,7 +226,7 @@ The Philippine equity market, the peso and gold are connected through three main
 
 **Sign convention.** The case brief defines `PHP_RET` only as the "peso exchange-rate return". We read a positive value as a rise in the value of the peso, that is, the return from holding pesos. If the series is instead the change in the PHP-per-USD rate, every expected sign involving `PHP_RET` below reverses. The statistical tests are unaffected; only the economic reading changes.
 
-**Efficient-market benchmark.** Under weak-form market efficiency, past returns contain no exploitable information about future returns (Fama, 1970). The Granger-predictability tests in Section 4 therefore test this benchmark directly. Rejecting the null would mean that information is absorbed into prices across these markets with a lag.
+**Efficient-market benchmark.** Under weak-form efficiency, a market's own past returns, and under semi-strong-form efficiency, other public information such as past returns in related markets, contain no exploitable information about future returns (Fama, 1970). The own-lag coefficients in Section 4 therefore test the weak form, and the cross-market Granger-predictability tests test the semi-strong form. Rejecting the null would mean that information is absorbed into prices across these markets with a lag.
 
 The framework also separates two kinds of interaction that the model captures in different places. *Contemporaneous* co-movement within the same month appears in the correlation of the VAR residuals and drives the impulse-response identification. *Lagged* (predictive) effects appear in the slope coefficients and drive the Granger tests.
 
@@ -896,6 +939,6 @@ The research question asks how Philippine equity, peso and gold returns interact
 
 **Gold behaves independently.** Gold returns are not predicted by the Philippine markets and do not predict them. Gold shocks have no significant effect on equities at any horizon, and gold's forecast-error variance is almost entirely its own. The negative same-month correlation with equities is in the direction of the safe-haven channel (Baur & Lucey, 2010), but it is too weak to matter on average.
 
-**The evidence goes against weak-form efficiency.** Each market's own lag and the lagged peso return are significant, so past returns contain some information about future returns. Under the efficient-market benchmark (Fama, 1970), this should not happen. The predictive content is modest, though, with adjusted $R^2$ values of at most `r round(max(sapply(var_model$varresult, \(m) summary(m)$adj.r.squared)), 2)`, and the data are simulated, so this result says more about how the dataset was generated than about the real Philippine market.
+**The evidence goes against weak- and semi-strong-form efficiency.** Each market's own lag is significant, which goes against the weak form, and the lagged peso return is significant in the equity equation, which goes against the semi-strong form. Under the efficient-market benchmark (Fama, 1970), neither should happen. The predictive content is modest, though, with adjusted $R^2$ values of at most `r round(max(sapply(var_model$varresult, \(m) summary(m)$adj.r.squared)), 2)`, and the data are simulated, so this result says more about how the dataset was generated than about the real Philippine market.
 
 Overall, the answer to the research question is that the three markets interact mostly through same-month co-movement, while the only economically and statistically meaningful *predictive* relationship runs from the peso to Philippine equities. All of these findings describe predictive relationships in a reduced-form model and should not be read as proof of a causal effect.
